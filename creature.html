@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>body{margin:0;overflow:hidden;background:#090909;display:flex;align-items:center;justify-content:center;height:100vh}</style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.0/p5.min.js"></script>
+</head>
+<body>
+<script>
+// ====== 共通パラメータ ======
+const SWIM_SPEED   = 0.70;
+const BODY_LEN     = 360;
+const N_SEG        = 100;
+const TRAIL_MAX    = 3000;
+const WALL_MARGIN  = 150;
+const WALL_HARD    = 35;
+const HEAD_W       = 7.5;
+const TAIL_W       = 0.6;
+const BRIGHT_SIDE  = 1;
+
+let t = 0;
+let glowOn = true;
+let creatures = [];
+
+// URLパラメータから初期数を取得（デフォルト1）
+function getInitialCount() {
+  const params = new URLSearchParams(window.location.search);
+  const n = parseInt(params.get('n'));
+  return (n > 0 && n <= 20) ? n : 1;
+}
+
+// 個体数に応じて描画コストを自動調整
+function adaptiveDetail(count) {
+  if (count <= 4)  return { strands: 156, texU: 70, texV: 17, glowPasses: 4 };
+  if (count <= 8)  return { strands: 80,  texU: 40, texV: 12, glowPasses: 3 };
+  if (count <= 16)  return { strands: 40,  texU: 25, texV: 8,  glowPasses: 2 };
+  return                   { strands: 20,  texU: 15, texV: 5,  glowPasses: 1 };
+}
+
+function keSignal(x, y, t) {
+  const k = 5 * cos(x / 14) * cos(y / 30);
+  const e = y / 8 - 13;
+  const d = pow(mag(k, e), 2) / 59 + 4;
+  const angleTerm = atan2(k, e);
+  const q = 60 - 3 * sin(angleTerm * e);
+  const c = d / 2 + e / 99 - t / 18;
+  return { k, e, d, q, c };
+}
+
+// ====== Creature クラス ======
+class Creature {
+  constructor(x, y, angle) {
+    this.headPos    = createVector(x, y);
+    this.headAngle  = angle;
+    this.headAngVel = 0;
+    this.trail      = [];
+    this.phaseOff   = random(100); // 個体差用の位相
+
+    // 軌跡を事前充填
+    for (let i = TRAIL_MAX - 1; i >= 0; i--) {
+      this.trail.push(createVector(
+        this.headPos.x - cos(this.headAngle) * i * SWIM_SPEED,
+        this.headPos.y - sin(this.headAngle) * i * SWIM_SPEED
+      ));
+    }
+  }
+
+  getBodyCurvature() {
+    const n = this.trail.length;
+    if (n < 30) return 0;
+    const a1 = atan2(
+      this.trail[n-1].y - this.trail[n-8].y,
+      this.trail[n-1].x - this.trail[n-8].x
+    );
+    const a2 = atan2(
+      this.trail[n-8].y - this.trail[n-25].y,
+      this.trail[n-8].x - this.trail[n-25].x
+    );
+    return atan2(sin(a1 - a2), cos(a1 - a2));
+  }
+
+  sampleSpine() {
+    const spine = [];
+    const segLen = BODY_LEN / N_SEG;
+    spine.push(this.trail[this.trail.length - 1].copy());
+
+    let accum = 0;
+    for (let idx = this.trail.length - 1; idx > 0 && spine.length <= N_SEG; idx--) {
+      const a = this.trail[idx];
+      const b = this.trail[idx - 1];
+      const d = p5.Vector.dist(a, b);
+      if (d < 0.0001) continue;
+      let remaining = d;
+      let offset = 0;
+      while (accum + remaining >= segLen && spine.length <= N_SEG) {
+        const needed = segLen - accum;
+        offset += needed;
+        spine.push(p5.Vector.lerp(a, b, offset / d));
+        remaining -= needed;
+        accum = 0;
+      }
+      accum += remaining;
+    }
+
+    while (spine.length <= N_SEG) {
+      const n = spine.length;
+      const dir = n >= 2
+        ? p5.Vector.sub(spine[n-1], spine[n-2]).normalize()
+        : p5.Vector.fromAngle(this.headAngle + PI);
+      spine.push(p5.Vector.add(spine[n-1], dir.mult(segLen)));
+    }
+    return spine;
+  }
+
+  update() {
+    const ph = this.phaseOff;
+
+    // 蛇行（直線ベース、ごく穏やか）
+    let wander = 0.0004 * sin(t * 0.0025 + ph)
+               + 0.0003 * sin(t * 0.0065 + ph * 0.7)
+               + (noise(t * 0.0008 + ph) - 0.5) * 0.0006;
+
+    // 壁回避
+    const hx = this.headPos.x, hy = this.headPos.y;
+    const m = WALL_MARGIN;
+    let avoidX = 0, avoidY = 0;
+    const dL = hx, dR = width - hx, dT = hy, dB = height - hy;
+    if (dL < m) avoidX += pow(1 - dL / m, 2.2);
+    if (dR < m) avoidX -= pow(1 - dR / m, 2.2);
+    if (dT < m) avoidY += pow(1 - dT / m, 2.2);
+    if (dB < m) avoidY -= pow(1 - dB / m, 2.2);
+
+    const avoidMag = mag(avoidX, avoidY);
+    if (avoidMag > 0.001) {
+      const desiredAngle = atan2(avoidY, avoidX);
+      let angleDiff = atan2(
+        sin(desiredAngle - this.headAngle),
+        cos(desiredAngle - this.headAngle)
+      );
+      const curvature = this.getBodyCurvature();
+      if (abs(angleDiff) > 0.5) {
+        if (curvature > 0.02 && angleDiff < 0) angleDiff += 0.008;
+        if (curvature < -0.02 && angleDiff > 0) angleDiff -= 0.008;
+      }
+      this.headAngVel += angleDiff * avoidMag * 0.028;
+    }
+
+    // 緊急補正
+    if (hx < WALL_HARD || hx > width - WALL_HARD ||
+        hy < WALL_HARD || hy > height - WALL_HARD) {
+      const toCenter = atan2(height/2 - hy, width/2 - hx);
+      const diff = atan2(
+        sin(toCenter - this.headAngle),
+        cos(toCenter - this.headAngle)
+      );
+      this.headAngVel += diff * 0.06;
+    }
+
+    this.headAngVel += wander;
+    this.headAngVel *= 0.88;
+    this.headAngVel = constrain(this.headAngVel, -0.025, 0.025);
+    this.headAngle += this.headAngVel;
+
+    this.headPos.x += cos(this.headAngle) * SWIM_SPEED;
+    this.headPos.y += sin(this.headAngle) * SWIM_SPEED;
+    this.headPos.x = constrain(this.headPos.x, 1, width - 1);
+    this.headPos.y = constrain(this.headPos.y, 1, height - 1);
+
+    this.trail.push(this.headPos.copy());
+    while (this.trail.length > TRAIL_MAX) this.trail.shift();
+  }
+
+  draw(detail) {
+    const rawSpine = this.sampleSpine();
+
+    // うねり
+    const P = [];
+    for (let i = 0; i <= N_SEG; i++) {
+      const u = i / N_SEG;
+      const pt = rawSpine[i];
+      let tangent;
+      if (i === 0) tangent = p5.Vector.sub(rawSpine[0], rawSpine[1]);
+      else if (i === N_SEG) tangent = p5.Vector.sub(rawSpine[i-1], rawSpine[i]);
+      else tangent = p5.Vector.sub(rawSpine[i-1], rawSpine[i+1]);
+      tangent.normalize();
+      const normal = createVector(-tangent.y, tangent.x);
+
+      const ampBase = 12 * pow(u, 1.4);
+      const phase = t * 0.055 - u * 3.8;
+      const baseWave = ampBase * sin(phase);
+
+      const sig = keSignal(i % 20, i / 40, t * 0.004);
+      const keWave = (sig.q - 60) * 0.6 * pow(u, 1.2)
+                   * sin(sig.c + u * TWO_PI * 0.35);
+      const offset = baseWave + keWave;
+
+      P.push(createVector(pt.x + normal.x * offset, pt.y + normal.y * offset));
+    }
+
+    // 輪郭
+    const leftB = [], rightB = [];
+    for (let i = 0; i <= N_SEG; i++) {
+      const u = i / N_SEG;
+      const belly = 1 + 0.28 * sin(PI * u);
+      const w = lerp(HEAD_W, TAIL_W, pow(u, 1.25)) * belly;
+      let tangent;
+      if (i === N_SEG) tangent = p5.Vector.sub(P[i-1], P[i]);
+      else tangent = p5.Vector.sub(P[min(i+1, N_SEG)], P[i]);
+      tangent.normalize();
+      const nrm = createVector(-tangent.y, tangent.x);
+      leftB.push(createVector(P[i].x - nrm.x * w, P[i].y - nrm.y * w));
+      rightB.push(createVector(P[i].x + nrm.x * w, P[i].y + nrm.y * w));
+    }
+
+    // 輪郭頂点リスト（頭部円弧含む）
+    const headT = p5.Vector.sub(P[1], P[0]).normalize();
+    const headN = createVector(-headT.y, headT.x);
+    const headR = p5.Vector.dist(P[0], rightB[0]);
+    const arcSteps = 38;
+    const ov = []; // outline verts
+    for (let i = 0; i <= N_SEG; i++) ov.push([leftB[i].x, leftB[i].y]);
+    for (let i = N_SEG; i >= 0; i--) ov.push([rightB[i].x, rightB[i].y]);
+    for (let j = 1; j < arcSteps; j++) {
+      const a = lerp(PI/2, -PI/2, j / arcSteps);
+      const v = p5.Vector.add(
+        headT.copy().mult(-cos(a)),
+        headN.copy().mult(sin(a))
+      ).mult(headR);
+      ov.push([P[0].x + v.x, P[0].y + v.y]);
+    }
+
+    const drawOL = () => {
+      beginShape();
+      for (const [x, y] of ov) curveVertex(x, y);
+      endShape(CLOSE);
+    };
+
+    // 光彩
+    const dc = drawingContext;
+    if (glowOn) {
+      noFill();
+      strokeJoin(ROUND);
+      strokeCap(ROUND);
+      const allPasses = [
+        { blur: 80, weight: 12, r: 255, g: 20, b: 10, a: 3  },
+        { blur: 50, weight: 8,  r: 255, g: 30, b: 15, a: 5  },
+        { blur: 25, weight: 5,  r: 255, g: 40, b: 15, a: 10 },
+        { blur: 10, weight: 3,  r: 255, g: 50, b: 20, a: 18 },
+      ];
+      const passes = allPasses.slice(allPasses.length - detail.glowPasses);
+      for (const pass of passes) {
+        dc.shadowBlur  = pass.blur;
+        dc.shadowColor = `rgba(${pass.r}, ${pass.g}, ${pass.b}, 0.5)`;
+        stroke(pass.r, pass.g, pass.b, pass.a);
+        strokeWeight(pass.weight);
+        drawOL();
+      }
+      dc.shadowBlur  = 0;
+      dc.shadowColor = 'transparent';
+    }
+
+    // 輪郭線
+    noFill();
+    stroke(255, 45);
+    strokeWeight(1);
+    strokeJoin(ROUND);
+    strokeCap(ROUND);
+    drawOL();
+
+    // ストランド
+    const renderStep = max(1, floor(N_SEG / 20));
+    const renderIdx = [];
+    for (let i = 0; i <= N_SEG; i += renderStep) renderIdx.push(i);
+    if (renderIdx[renderIdx.length-1] !== N_SEG) renderIdx.push(N_SEG);
+
+    noFill();
+    strokeWeight(0.9);
+    for (let s = 0; s < detail.strands; s++) {
+      const v = detail.strands === 1 ? 0 : map(s, 0, detail.strands - 1, -1, 1);
+      const side = BRIGHT_SIDE * v;
+      const highlight = pow(constrain((side + 1) / 2, 0, 1), 1.8);
+      stroke(255, 22 + 105 * highlight);
+      beginShape();
+      for (const ri of renderIdx) {
+        const x = lerp(leftB[ri].x, rightB[ri].x, (v + 1) * 0.5);
+        const y = lerp(leftB[ri].y, rightB[ri].y, (v + 1) * 0.5);
+        curveVertex(x, y);
+      }
+      endShape();
+    }
+
+    // テクスチャ
+    strokeWeight(1);
+    for (let ui = 0; ui <= detail.texU; ui++) {
+      const u = ui / detail.texU;
+      const uu = u * N_SEG;
+      const i0 = constrain(floor(uu), 0, N_SEG - 1);
+      const i1 = i0 + 1;
+      const f = uu - i0;
+      const lx = lerp(leftB[i0].x, leftB[i1].x, f);
+      const ly = lerp(leftB[i0].y, leftB[i1].y, f);
+      const rx = lerp(rightB[i0].x, rightB[i1].x, f);
+      const ry = lerp(rightB[i0].y, rightB[i1].y, f);
+      for (let vi = 0; vi <= detail.texV; vi++) {
+        const v = map(vi, 0, detail.texV, -1, 1);
+        const tSide = (v + 1) * 0.5;
+        const x = lerp(lx, rx, tSide);
+        const y = lerp(ly, ry, tSide);
+        const side = BRIGHT_SIDE * v;
+        const highlight = pow(constrain((side + 1) / 2, 0, 1), 2.2);
+        stroke(255, 8 + 55 * highlight);
+        point(x, y);
+      }
+    }
+  }
+}
+
+// ====== 個体の追加/削除 ======
+function addCreature() {
+  if (creatures.length >= 20) return;
+  const x = random(WALL_MARGIN, width - WALL_MARGIN);
+  const y = random(WALL_MARGIN, height - WALL_MARGIN);
+  const angle = random(TWO_PI);
+  creatures.push(new Creature(x, y, angle));
+  console.log('creatures:', creatures.length);
+}
+
+function removeCreature() {
+  if (creatures.length > 1) {
+    creatures.pop();
+    console.log('creatures:', creatures.length);
+  }
+}
+
+function keyPressed() {
+  if (key === 'g' || key === 'G') {
+    glowOn = !glowOn;
+    console.log('glow:', glowOn ? 'ON' : 'OFF');
+  }
+  if (key === '+' || key === '=' || key === ';') addCreature();
+  if (key === '-')                                removeCreature();
+}
+
+function setup() {
+  createCanvas(650, 650);
+  pixelDensity(1);
+  noFill();
+  const count = getInitialCount();
+  for (let i = 0; i < count; i++) addCreature();
+}
+
+function draw() {
+  background(9);
+  t += 1;
+  const detail = adaptiveDetail(creatures.length);
+  for (const c of creatures) c.update();
+  for (const c of creatures) c.draw(detail);
+}
+</script>
+</body>
+</html>
